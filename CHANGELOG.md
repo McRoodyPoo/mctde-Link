@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New opt-in diagnostic `[TruePing] LogRelayState=1`: logs whether each peer's Steam P2P session is going through a Steam relay (plus connection state and remote address), once when first known and again on every change.
+- New opt-in diagnostic `[Debug] LogPacketRates=1`: once a second, logs how many of the game's own packets arrived from each peer, grouped by size and first two bytes, with the rate and the mean/min/max gap between packets.
+- Both are off by default, need `[Settings] EnableLogging=1`, and only read and log: nothing extra is sent and true ping behaves as before.
+
 ## v0.4.9 - NoRedist
 
 - Works on a fresh Windows install: `d3d9.dll` now has the C++ runtime built in. Before, a PC without the Visual C++ 2015-2022 (x86) redistributable couldn't load mctde-Link and Dark Souls closed immediately.

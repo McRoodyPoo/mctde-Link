@@ -554,6 +554,9 @@ static int g_truePingDisplayMode = 2;
 static int g_truePingBestWindow = 8;
 static int g_truePingPollSleepMs = 1;
 static bool g_truePingUseHighResTimer = true;
+// Opt-in diagnostics, both off by default. See TickRelayStateLog / FlushPacketRateLog.
+static bool g_truePingLogRelayState = false; // [TruePing] LogRelayState
+static bool g_logPacketRates = false;        // [Debug] LogPacketRates
 static bool g_truePingTimerPeriodSet = false;
 typedef UINT(WINAPI* TimePeriodFn)(UINT);
 static TimePeriodFn g_timeBeginPeriodFn = NULL;
@@ -715,11 +718,13 @@ typedef void* (__cdecl* SteamNetworkingThunkFn)();
 typedef bool(__thiscall* SteamSendP2PPacketFn)(void* self, uint64_t steamIDRemote, const void* pubData, uint32_t cubData, int eP2PSendType, int nChannel);
 typedef bool(__thiscall* SteamIsP2PPacketAvailableFn)(void* self, uint32_t* pcubMsgSize, int nChannel);
 typedef bool(__thiscall* SteamReadP2PPacketFn)(void* self, void* pubDest, uint32_t cubDest, uint32_t* pcubMsgSize, uint64_t* psteamIDRemote, int nChannel);
+typedef bool(__thiscall* SteamGetP2PSessionStateFn)(void* self, uint64_t steamIDRemote, void* pConnectionState);
 
 static void* g_steamNetworkingIface = NULL;
 static SteamSendP2PPacketFn g_steamSendP2PPacket = NULL;
 static SteamIsP2PPacketAvailableFn g_steamIsP2PPacketAvailable = NULL;
 static SteamReadP2PPacketFn g_steamReadP2PPacket = NULL;
+static SteamGetP2PSessionStateFn g_steamGetP2PSessionState = NULL; // only resolved when [TruePing] LogRelayState=1
 static LARGE_INTEGER g_qpcFrequency;
 
 static const uint32_t MCTP_MAGIC = 0x5054434D; // 'MCTP' little-endian.
@@ -1494,6 +1499,7 @@ static void LoadConfig(bool logIt)
 
     g_dumpOverlayData = GetPrivateProfileIntA("Debug", "DumpOverlayData", 0, g_iniPath) != 0;
     g_debugP2PBridge = GetPrivateProfileIntA("Debug", "DebugP2PBridge", 0, g_iniPath) != 0;
+    g_logPacketRates = GetPrivateProfileIntA("Debug", "LogPacketRates", 0, g_iniPath) != 0;
     g_identityTtlMs = (DWORD)GetPrivateProfileIntA("Debug", "IdentityTtlMs", 120000, g_iniPath);
     if (g_identityTtlMs < 5000)
         g_identityTtlMs = 5000;
@@ -1547,6 +1553,7 @@ static void LoadConfig(bool logIt)
     if (g_truePingPollSleepMs < 0) g_truePingPollSleepMs = 0;
     if (g_truePingPollSleepMs > 50) g_truePingPollSleepMs = 50;
     g_truePingUseHighResTimer = GetPrivateProfileIntA("TruePing", "UseHighResTimer", 1, g_iniPath) != 0;
+    g_truePingLogRelayState = GetPrivateProfileIntA("TruePing", "LogRelayState", 0, g_iniPath) != 0;
 
     g_webSocketEnabled = GetPrivateProfileIntA("WebSocket", "Enabled", 1, g_iniPath) != 0;
     g_webSocketPort = GetPrivateProfileIntA("WebSocket", "Port", 39876, g_iniPath);
@@ -1611,6 +1618,8 @@ static void LoadConfig(bool logIt)
             g_truePingPollSleepMs,
             g_truePingUseHighResTimer ? 1 : 0
         );
+        if (g_truePingLogRelayState || g_logPacketRates)
+            WriteLogf("Config diagnostics: logRelayState=%d logPacketRates=%d", g_truePingLogRelayState ? 1 : 0, g_logPacketRates ? 1 : 0);
     }
 }
 
@@ -3926,6 +3935,610 @@ static void SnapshotTruePingTargets(std::vector<uint64_t>& targets)
     AddRecentP2PRemoteTargets(targets);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Opt-in netcode diagnostics. Both are off by default and only ever log; neither sends anything.
+//   [TruePing] LogRelayState=1  -> TRUEPING_RELAY lines (is each peer's Steam P2P session relayed?)
+//   [Debug]    LogPacketRates=1 -> PKTRATE lines (arrival rate/interval of the game's own packets)
+// ---------------------------------------------------------------------------------------------
+
+// P2PSessionState_t from the Steamworks SDK (isteamnetworking.h, #pragma pack(push, 8) on Windows).
+// The layout is identical in ISteamNetworking004 and 005.
+#pragma pack(push, 8)
+struct SteamP2PSessionState
+{
+    uint8_t m_bConnectionActive;      // true if we've got an active open connection
+    uint8_t m_bConnecting;            // true if we're currently trying to establish a connection
+    uint8_t m_eP2PSessionError;       // last error recorded (EP2PSessionError)
+    uint8_t m_bUsingRelay;            // true if it's going through a relay server (TURN)
+    int32_t m_nBytesQueuedForSend;
+    int32_t m_nPacketsQueuedForSend;
+    uint32_t m_nRemoteIP;             // potential IP:Port of remote host. Could be TURN server. Host byte order.
+    uint16_t m_nRemotePort;
+};
+#pragma pack(pop)
+
+// Finds "SteamNetworkingNNN" interface version strings in a loaded module and returns a bitmask of
+// the NNN values seen (bit 4 = SteamNetworking004, bit 5 = SteamNetworking005, ...).
+static unsigned ScanModuleForSteamNetworkingVersions(HMODULE mod)
+{
+    unsigned mask = 0;
+    if (!mod)
+        return 0;
+
+    __try
+    {
+        const BYTE* base = (const BYTE*)mod;
+        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+        {
+            const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE)
+            {
+                static const char needle[] = "SteamNetworking0";
+                const DWORD needleLen = (DWORD)(sizeof(needle) - 1);
+                const DWORD size = nt->OptionalHeader.SizeOfImage;
+                for (DWORD i = 0; i + needleLen + 3 <= size; i++)
+                {
+                    if (base[i] != 'S' || memcmp(base + i, needle, needleLen) != 0)
+                        continue;
+                    BYTE d1 = base[i + needleLen];
+                    BYTE d2 = base[i + needleLen + 1];
+                    if (d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' || base[i + needleLen + 2] != 0)
+                        continue;
+                    int version = (d1 - '0') * 10 + (d2 - '0');
+                    if (version < 32)
+                        mask |= (1u << version);
+                }
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        // Keep whatever was found before the unreadable page.
+    }
+    return mask;
+}
+
+static bool ReadSteamNetworkingVtableSlot(int index, uintptr_t* outFn)
+{
+    *outFn = 0;
+    __try
+    {
+        uintptr_t* vtbl = *(uintptr_t**)g_steamNetworkingIface;
+        *outFn = vtbl[index];
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        *outFn = 0;
+        return false;
+    }
+    return true;
+}
+
+// GetP2PSessionState's vtable slot depends on the ISteamNetworking version behind SteamNetworking():
+//   SteamNetworking004: Send 0, IsAvailable 1, Read 2, Accept 3, CloseSession 4, GetP2PSessionState 5
+//   SteamNetworking005: Send 0, IsAvailable 1, Read 2, Accept 3, CloseSession 4, CloseChannel 5,
+//                       GetP2PSessionState 6, AllowP2PPacketRelay 7
+// (checked against the ISteamNetworking004/005 headers). 003 and older have no nChannel argument,
+// so they cannot be what the existing Send/Read calls talk to. The version is read from the
+// interface string steam_api.dll was built with instead of being assumed; any other answer leaves
+// the diagnostic off rather than calling a guessed slot.
+static bool ResolveSteamGetP2PSessionState()
+{
+    static bool tried = false;
+    if (g_steamGetP2PSessionState)
+        return true;
+    if (tried || !g_steamNetworkingIface)
+        return false;
+    tried = true;
+
+    const char* source = "steam_api.dll";
+    unsigned mask = ScanModuleForSteamNetworkingVersions(GetModuleHandleA("steam_api.dll"));
+    if (mask == 0)
+    {
+        source = "game exe";
+        mask = ScanModuleForSteamNetworkingVersions(GetModuleHandleA(NULL));
+    }
+
+    int index = -1;
+    int version = -1;
+    if (mask == (1u << 4)) { version = 4; index = 5; }
+    else if (mask == (1u << 5)) { version = 5; index = 6; }
+
+    if (index < 0)
+    {
+        WriteLogf("TRUEPING_RELAY disabled: could not pin the ISteamNetworking version (version mask=%08X from %s; need exactly SteamNetworking004 or SteamNetworking005).", mask, source);
+        return false;
+    }
+
+    uintptr_t fn = 0;
+    if (!ReadSteamNetworkingVtableSlot(index, &fn) || !LooksLikePointer(fn))
+    {
+        WriteLogf("TRUEPING_RELAY disabled: SteamNetworking%03d vtable slot %d is not callable (%08X).", version, index, (DWORD)fn);
+        return false;
+    }
+
+    g_steamGetP2PSessionState = (SteamGetP2PSessionStateFn)fn;
+    WriteLogf("TRUEPING_RELAY resolved GetP2PSessionState=%08X (SteamNetworking%03d from %s, vtable slot %d).", (DWORD)fn, version, source, index);
+    return true;
+}
+
+// Returns false only when the call itself faulted. *outHasSession is Steam's own return value.
+static bool QuerySteamP2PSessionState(uint64_t steamId, SteamP2PSessionState* outState, bool* outHasSession)
+{
+    // Oversized scratch so a layout surprise cannot write past the struct.
+    union
+    {
+        SteamP2PSessionState state;
+        BYTE raw[64];
+    } buf;
+    ZeroMemory(&buf, sizeof(buf));
+    bool hasSession = false;
+
+    __try { hasSession = g_steamGetP2PSessionState(g_steamNetworkingIface, steamId, &buf.state) ? true : false; }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+
+    *outState = buf.state;
+    *outHasSession = hasSession;
+    return true;
+}
+
+struct RelayPeerLogState
+{
+    uint64_t steamId;
+    ULONGLONG lastSeenTick;
+    bool logged;
+    bool hasSession;
+    uint8_t active;
+    uint8_t connecting;
+    uint8_t sessionError;
+    uint8_t usingRelay;
+    uint32_t remoteIp;
+    uint16_t remotePort;
+};
+
+static const int RELAY_LOG_MAX_PEERS = 16;
+static RelayPeerLogState g_relayLogPeers[RELAY_LOG_MAX_PEERS];
+
+static void SnapshotTruePingTargets(std::vector<uint64_t>& targets);
+
+// Runs on the true-ping thread, about once a second, over the same SteamIDs true ping targets.
+static void TickRelayStateLog()
+{
+    static ULONGLONG lastTick = 0;
+    ULONGLONG now = GetTickCount64();
+    if (lastTick != 0 && now - lastTick < 1000)
+        return;
+    lastTick = now;
+
+    if (!ResolveSteamGetP2PSessionState())
+        return;
+
+    std::vector<uint64_t> targets;
+    SnapshotTruePingTargets(targets);
+
+    for (size_t i = 0; i < targets.size(); i++)
+    {
+        uint64_t steamId = targets[i];
+
+        RelayPeerLogState* slot = NULL;
+        RelayPeerLogState* oldest = &g_relayLogPeers[0];
+        for (int j = 0; j < RELAY_LOG_MAX_PEERS; j++)
+        {
+            RelayPeerLogState* p = &g_relayLogPeers[j];
+            if (p->steamId == steamId)
+            {
+                slot = p;
+                break;
+            }
+            if (p->lastSeenTick < oldest->lastSeenTick)
+                oldest = p;
+        }
+        if (!slot)
+        {
+            // Unused slots have lastSeenTick 0, so they are taken before any live peer is evicted.
+            slot = oldest;
+            ZeroMemory(slot, sizeof(*slot));
+            slot->steamId = steamId;
+        }
+        slot->lastSeenTick = now;
+
+        SteamP2PSessionState state;
+        ZeroMemory(&state, sizeof(state));
+        bool hasSession = false;
+        if (!QuerySteamP2PSessionState(steamId, &state, &hasSession))
+        {
+            WriteLogLine("TRUEPING_RELAY exception from GetP2PSessionState; disabling relay-state logging for this run.");
+            g_steamGetP2PSessionState = NULL;
+            return;
+        }
+
+        if (!hasSession)
+        {
+            // Nothing known yet. Only worth a line if a session we already reported went away.
+            if (slot->logged && slot->hasSession)
+            {
+                slot->hasSession = false;
+                WriteLogf("TRUEPING_RELAY steam=%08X%08X session=0 (Steam no longer reports a P2P session)", (DWORD)(steamId >> 32), (DWORD)(steamId & 0xFFFFFFFF));
+            }
+            continue;
+        }
+
+        bool changed = !slot->logged || !slot->hasSession ||
+            slot->usingRelay != state.m_bUsingRelay ||
+            slot->active != state.m_bConnectionActive ||
+            slot->connecting != state.m_bConnecting ||
+            slot->sessionError != state.m_eP2PSessionError ||
+            slot->remoteIp != state.m_nRemoteIP ||
+            slot->remotePort != state.m_nRemotePort;
+        if (!changed)
+            continue;
+
+        bool first = !slot->logged;
+        slot->logged = true;
+        slot->hasSession = true;
+        slot->usingRelay = state.m_bUsingRelay;
+        slot->active = state.m_bConnectionActive;
+        slot->connecting = state.m_bConnecting;
+        slot->sessionError = state.m_eP2PSessionError;
+        slot->remoteIp = state.m_nRemoteIP;
+        slot->remotePort = state.m_nRemotePort;
+
+        WriteLogf(
+            "TRUEPING_RELAY steam=%08X%08X %s usingRelay=%u connectionActive=%u connecting=%u sessionError=%u remote=%u.%u.%u.%u:%u",
+            (DWORD)(steamId >> 32),
+            (DWORD)(steamId & 0xFFFFFFFF),
+            first ? "first" : "changed",
+            (unsigned)state.m_bUsingRelay,
+            (unsigned)state.m_bConnectionActive,
+            (unsigned)state.m_bConnecting,
+            (unsigned)state.m_eP2PSessionError,
+            (unsigned)((state.m_nRemoteIP >> 24) & 0xFF),
+            (unsigned)((state.m_nRemoteIP >> 16) & 0xFF),
+            (unsigned)((state.m_nRemoteIP >> 8) & 0xFF),
+            (unsigned)(state.m_nRemoteIP & 0xFF),
+            (unsigned)state.m_nRemotePort
+        );
+    }
+}
+
+// ---- [Debug] LogPacketRates ----
+// The receive hook only bumps counters in these fixed tables; PollThread formats and logs them.
+// A bucket is (payload size, first two payload bytes). The Steam channel is not part of the key:
+// it is not in any register or stack slot the hook reads at VA 0072BBBA.
+static const int PKTRATE_MAX_PEERS = 8;
+static const int PKTRATE_MAX_BUCKETS = 64;
+static const int PKTRATE_HEAD_BYTES = 10;
+static const int PKTRATE_BUCKET_IDLE_WINDOWS = 5;
+static const int PKTRATE_PEER_IDLE_WINDOWS = 10;
+
+struct PacketRateBucket
+{
+    bool used;
+    uint8_t idleWindows;
+    uint8_t headLen;
+    BYTE head[PKTRATE_HEAD_BYTES]; // start of the most recent packet in this bucket
+    uint32_t size;
+    uint32_t count;                // packets this window
+    uint32_t intervalCount;        // intervals this window (includes the one reaching back into the last window)
+    uint64_t lastQpc;
+    uint64_t sumDtQpc;
+    uint64_t minDtQpc;
+    uint64_t maxDtQpc;
+};
+
+struct PacketRatePeer
+{
+    uint64_t steamId;
+    uint32_t total;                // all packets this window, including overflow
+    uint32_t overflow;             // packets that found no free bucket
+    uint32_t idleWindows;
+    PacketRateBucket buckets[PKTRATE_MAX_BUCKETS];
+};
+
+static CRITICAL_SECTION g_packetRateLock;
+static bool g_packetRateLockReady = false;
+static PacketRatePeer g_packetRatePeers[PKTRATE_MAX_PEERS];
+static PacketRatePeer g_packetRateSnapshot[PKTRATE_MAX_PEERS];
+static uint32_t g_packetRateUntrackedPeerPackets = 0;
+
+// Called from the game's receive path. No allocation, no logging, one short uncontended lock.
+static void PacketRateTally(uint64_t steamId, const BYTE* packetBuf, uint32_t bytesRead)
+{
+    if (!g_packetRateLockReady || !packetBuf || bytesRead == 0 || steamId == 0)
+        return;
+
+    uint64_t now = QpcNow();
+
+    EnterCriticalSection(&g_packetRateLock);
+
+    PacketRatePeer* peer = NULL;
+    PacketRatePeer* freePeer = NULL;
+    for (int i = 0; i < PKTRATE_MAX_PEERS; i++)
+    {
+        PacketRatePeer* p = &g_packetRatePeers[i];
+        if (p->steamId == steamId)
+        {
+            peer = p;
+            break;
+        }
+        if (p->steamId == 0 && !freePeer)
+            freePeer = p;
+    }
+    if (!peer && freePeer)
+    {
+        peer = freePeer;
+        peer->steamId = steamId;
+    }
+
+    if (!peer)
+    {
+        g_packetRateUntrackedPeerPackets++;
+    }
+    else
+    {
+        peer->total++;
+
+        BYTE b0 = packetBuf[0];
+        BYTE b1 = bytesRead > 1 ? packetBuf[1] : 0;
+
+        PacketRateBucket* bucket = NULL;
+        PacketRateBucket* freeBucket = NULL;
+        for (int i = 0; i < PKTRATE_MAX_BUCKETS; i++)
+        {
+            PacketRateBucket* b = &peer->buckets[i];
+            if (!b->used)
+            {
+                if (!freeBucket)
+                    freeBucket = b;
+                continue;
+            }
+            if (b->size == bytesRead && b->head[0] == b0 && b->head[1] == b1)
+            {
+                bucket = b;
+                break;
+            }
+        }
+        if (!bucket && freeBucket)
+        {
+            bucket = freeBucket;
+            ZeroMemory(bucket, sizeof(*bucket));
+            bucket->used = true;
+            bucket->size = bytesRead;
+        }
+
+        if (!bucket)
+        {
+            peer->overflow++;
+        }
+        else
+        {
+            if (bucket->lastQpc != 0 && now >= bucket->lastQpc)
+            {
+                uint64_t dt = now - bucket->lastQpc;
+                if (bucket->intervalCount == 0 || dt < bucket->minDtQpc)
+                    bucket->minDtQpc = dt;
+                if (bucket->intervalCount == 0 || dt > bucket->maxDtQpc)
+                    bucket->maxDtQpc = dt;
+                bucket->sumDtQpc += dt;
+                bucket->intervalCount++;
+            }
+            bucket->lastQpc = now;
+            bucket->count++;
+
+            uint32_t headLen = bytesRead < (uint32_t)PKTRATE_HEAD_BYTES ? bytesRead : (uint32_t)PKTRATE_HEAD_BYTES;
+            ZeroMemory(bucket->head, sizeof(bucket->head));
+            memcpy(bucket->head, packetBuf, headLen);
+            bucket->headLen = (uint8_t)headLen;
+        }
+    }
+
+    LeaveCriticalSection(&g_packetRateLock);
+}
+
+// Formats a QPC tick count as milliseconds with two decimals ("33.41ms").
+static void FormatQpcAsMs(uint64_t ticks, uint64_t freq, char* out)
+{
+    uint64_t us = (ticks * 1000000ULL) / freq;
+    wsprintfA(out, "%u.%02ums", (unsigned)(us / 1000ULL), (unsigned)((us % 1000ULL) / 10ULL));
+}
+
+// Runs on PollThread. Logs at most once a second; takes the lock only to copy and reset the tables.
+static void FlushPacketRateLog()
+{
+    static bool wasEnabled = false;
+    static uint64_t lastFlushQpc = 0;
+
+    if (!g_packetRateLockReady)
+        return;
+
+    if (!g_logPacketRates)
+    {
+        wasEnabled = false;
+        return;
+    }
+
+    LARGE_INTEGER freqLi;
+    if (!QueryPerformanceFrequency(&freqLi) || freqLi.QuadPart <= 0)
+        return;
+    uint64_t freq = (uint64_t)freqLi.QuadPart;
+    uint64_t now = QpcNow();
+
+    if (!wasEnabled)
+    {
+        // Just switched on: start from an empty table so the first window is a clean one.
+        EnterCriticalSection(&g_packetRateLock);
+        ZeroMemory(g_packetRatePeers, sizeof(g_packetRatePeers));
+        g_packetRateUntrackedPeerPackets = 0;
+        LeaveCriticalSection(&g_packetRateLock);
+        wasEnabled = true;
+        lastFlushQpc = now;
+        WriteLogLine("PKTRATE enabled: logging the game's received P2P packets per peer, bucketed by (size, first two bytes).");
+        return;
+    }
+
+    if (now <= lastFlushQpc || now - lastFlushQpc < freq)
+        return;
+
+    uint64_t windowUs = ((now - lastFlushQpc) * 1000000ULL) / freq;
+    lastFlushQpc = now;
+    if (windowUs == 0)
+        return;
+
+    uint32_t untracked = 0;
+    EnterCriticalSection(&g_packetRateLock);
+    memcpy(g_packetRateSnapshot, g_packetRatePeers, sizeof(g_packetRateSnapshot));
+    untracked = g_packetRateUntrackedPeerPackets;
+    g_packetRateUntrackedPeerPackets = 0;
+    for (int i = 0; i < PKTRATE_MAX_PEERS; i++)
+    {
+        PacketRatePeer* peer = &g_packetRatePeers[i];
+        if (peer->steamId == 0)
+            continue;
+
+        if (peer->total == 0)
+        {
+            if (++peer->idleWindows >= (uint32_t)PKTRATE_PEER_IDLE_WINDOWS)
+            {
+                ZeroMemory(peer, sizeof(*peer));
+                continue;
+            }
+        }
+        else
+        {
+            peer->idleWindows = 0;
+        }
+        peer->total = 0;
+        peer->overflow = 0;
+
+        for (int j = 0; j < PKTRATE_MAX_BUCKETS; j++)
+        {
+            PacketRateBucket* b = &peer->buckets[j];
+            if (!b->used)
+                continue;
+            if (b->count == 0)
+            {
+                if (++b->idleWindows >= PKTRATE_BUCKET_IDLE_WINDOWS)
+                {
+                    b->used = false;
+                    continue;
+                }
+            }
+            else
+            {
+                b->idleWindows = 0;
+            }
+            // lastQpc is kept so the first interval of the next window is still measured.
+            b->count = 0;
+            b->intervalCount = 0;
+            b->sumDtQpc = 0;
+            b->minDtQpc = 0;
+            b->maxDtQpc = 0;
+        }
+    }
+    LeaveCriticalSection(&g_packetRateLock);
+
+    if (untracked != 0)
+        WriteLogf("PKTRATE %u packets came from peers beyond the %d tracked SteamIDs and were not bucketed.", untracked, PKTRATE_MAX_PEERS);
+
+    for (int i = 0; i < PKTRATE_MAX_PEERS; i++)
+    {
+        const PacketRatePeer* peer = &g_packetRateSnapshot[i];
+        if (peer->steamId == 0 || peer->total == 0)
+            continue;
+
+        int order[PKTRATE_MAX_BUCKETS];
+        int bucketCount = 0;
+        for (int j = 0; j < PKTRATE_MAX_BUCKETS; j++)
+        {
+            if (peer->buckets[j].used && peer->buckets[j].count > 0)
+                order[bucketCount++] = j;
+        }
+        // Busiest bucket first.
+        for (int a = 1; a < bucketCount; a++)
+        {
+            int key = order[a];
+            int b = a - 1;
+            while (b >= 0 && peer->buckets[order[b]].count < peer->buckets[key].count)
+            {
+                order[b + 1] = order[b];
+                b--;
+            }
+            order[b + 1] = key;
+        }
+
+        DWORD steamHigh = (DWORD)(peer->steamId >> 32);
+        DWORD steamLow = (DWORD)(peer->steamId & 0xFFFFFFFF);
+        uint64_t totalRate10 = ((uint64_t)peer->total * 10000000ULL) / windowUs;
+
+        WriteLogf(
+            "PKTRATE steam=%08X%08X window=%ums packets=%u rate=%u.%u/s buckets=%d overflow=%u",
+            steamHigh,
+            steamLow,
+            (unsigned)(windowUs / 1000ULL),
+            peer->total,
+            (unsigned)(totalRate10 / 10ULL),
+            (unsigned)(totalRate10 % 10ULL),
+            bucketCount,
+            peer->overflow
+        );
+
+        for (int k = 0; k < bucketCount; k++)
+        {
+            const PacketRateBucket* b = &peer->buckets[order[k]];
+            uint64_t rate10 = ((uint64_t)b->count * 10000000ULL) / windowUs;
+
+            char b1Text[8];
+            if (b->headLen > 1)
+                wsprintfA(b1Text, "%02X", (unsigned)b->head[1]);
+            else
+                lstrcpyA(b1Text, "--");
+
+            char meanText[32];
+            char minText[32];
+            char maxText[32];
+            if (b->intervalCount > 0)
+            {
+                FormatQpcAsMs(b->sumDtQpc / b->intervalCount, freq, meanText);
+                FormatQpcAsMs(b->minDtQpc, freq, minText);
+                FormatQpcAsMs(b->maxDtQpc, freq, maxText);
+            }
+            else
+            {
+                lstrcpyA(meanText, "-");
+                lstrcpyA(minText, "-");
+                lstrcpyA(maxText, "-");
+            }
+
+            char headText[PKTRATE_HEAD_BYTES * 3 + 1];
+            headText[0] = 0;
+            int headPos = 0;
+            for (int h = 0; h < (int)b->headLen && h < PKTRATE_HEAD_BYTES; h++)
+                headPos += wsprintfA(headText + headPos, h == 0 ? "%02X" : " %02X", (unsigned)b->head[h]);
+
+            WriteLogf(
+                "PKTRATE   steam=%08X%08X size=%u b0=%02X b1=%s n=%u rate=%u.%u/s dt_mean=%s dt_min=%s dt_max=%s intervals=%u head=%s",
+                steamHigh,
+                steamLow,
+                b->size,
+                (unsigned)b->head[0],
+                b1Text,
+                b->count,
+                (unsigned)(rate10 / 10ULL),
+                (unsigned)(rate10 % 10ULL),
+                meanText,
+                minText,
+                maxText,
+                b->intervalCount,
+                headText
+            );
+        }
+    }
+}
+
 static void TickTruePingSends()
 {
     if (!g_truePingEnabled || !g_truePingSendEnabled || !g_truePingLockReady)
@@ -4583,6 +5196,9 @@ extern "C" __declspec(noinline) void __cdecl OnSteamP2PReadSuccess(
 
     uint64_t steamId = ((uint64_t)steamIdHigh << 32) | (uint64_t)steamIdLow;
     RememberRecentP2PRemoteSteamId(steamId);
+
+    if (g_logPacketRates)
+        PacketRateTally(steamId, packetBuf, bytesRead);
 
     uint16_t packetHeader = 0;
     memcpy(&packetHeader, packetBuf, sizeof(packetHeader));
@@ -7113,6 +7729,8 @@ static DWORD WINAPI TruePingThread(LPVOID)
             TickTruePingSends();
             lastSendTick = now;
         }
+        if (g_truePingLogRelayState)
+            TickRelayStateLog();
         if (g_truePingPollSleepMs > 0)
             Sleep((DWORD)g_truePingPollSleepMs);
         else
@@ -7163,6 +7781,7 @@ static DWORD WINAPI PollThread(LPVOID)
         StabilizeRowsWithPrevious(rows, previousReal, rosterChanged);
 
         DumpDebugRows(rows, worldRows, nodesById);
+        FlushPacketRateLog();
 
         if (g_rowsLockReady)
         {
@@ -8512,6 +9131,13 @@ static DWORD WINAPI DelayedStartThread(LPVOID)
     {
         InitializeCriticalSection(&g_truePingLock);
         g_truePingLockReady = true;
+    }
+
+    if (!g_packetRateLockReady)
+    {
+        InitializeCriticalSection(&g_packetRateLock);
+        ZeroMemory(g_packetRatePeers, sizeof(g_packetRatePeers));
+        g_packetRateLockReady = true;
     }
 
     InstallHooks();

@@ -196,6 +196,21 @@ Writes periodic snapshots of world rows, Steam nodes, identities, and overlay ro
 
 Logs P2P identity-learning and packet bridge details. Leave off unless debugging identity/name/ping issues.
 
+`LogPacketRates=0`
+
+Diagnostic for measuring how often the game's own P2P packets arrive. Leave off for normal play. Needs `[Settings] EnableLogging=1`, since it only writes to the log.
+
+When on, the hook on the game's packet-receive path counts each packet per remote SteamID into a bucket keyed by payload size and the first two payload bytes (a guess at the packet kind). About once a second (once per `[Overlay] RefreshMs` if that is longer) the log gets one summary line per peer, then one line per bucket, busiest first:
+
+```text
+PKTRATE steam=<id> window=1004ms packets=92 rate=91.6/s buckets=5 overflow=0
+PKTRATE   steam=<id> size=<bytes> b0=<hex> b1=<hex> n=30 rate=29.8/s dt_mean=33.41ms dt_min=31.02ms dt_max=36.77ms intervals=30 head=<first 10 bytes>
+```
+
+`n` is the packet count in the window, `dt_*` are the mean, shortest and longest gap between consecutive packets of that bucket (the game runs at 30 fps, so one frame is about 33.3 ms), and `head` is the start of the most recent packet in the bucket. `dt_*` show `-` when a bucket has no gap to measure yet.
+
+Limits: up to 8 peers and 64 buckets per peer are tracked (`overflow` counts packets that found no free bucket; buckets idle for 5 windows are recycled). Packets shorter than 2 bytes are not counted. The Steam channel is not part of the bucket, because it is not available at the hook point. Only packets the game itself reads are counted, so true-ping side-channel packets never appear. Nothing is sent and no packet is changed.
+
 `IdentityTtlMs=120000`
 
 Optional supported key. Controls how long a learned player-number to SteamID identity may live after the row is no longer present. Minimum is clamped to `5000`.
@@ -241,6 +256,18 @@ Controls displayed true-ping smoothing. `0` shows latest raw RTT/2 sample, `1` u
 `BestWindow=8`
 
 Number of recent samples considered by `DisplayMode=2`. Clamped to `1` through `16`.
+
+`LogRelayState=0`
+
+Diagnostic: logs whether each peer's Steam P2P session goes through a Steam relay. Leave off for normal play. Needs `[Settings] EnableLogging=1`, and only runs while true ping itself is running (`Enabled=1` and at least one of `SendEnabled` / `ReceiveEnabled`).
+
+When on, the true-ping thread asks Steam about once a second for the session state (`ISteamNetworking::GetP2PSessionState`) of every remote SteamID that true ping targets, and logs a line the first time a peer's state is known and again whenever it changes:
+
+```text
+TRUEPING_RELAY steam=<id> first usingRelay=0 connectionActive=1 connecting=0 sessionError=0 remote=<ip>:<port>
+```
+
+`usingRelay=1` means packets to that peer travel through a Steam relay (TURN) server, which adds latency even between two game instances on one PC; `remote` can then be the relay's address. The call is read-only and does not change what is sent. If the Steam interface version behind `steam_api.dll` cannot be identified as `SteamNetworking004` or `SteamNetworking005`, the log says `TRUEPING_RELAY disabled: ...` and nothing is called.
 
 `Enabled=1`
 

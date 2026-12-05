@@ -697,8 +697,11 @@ DWORD WINAPI HubThread(LPVOID)
 // mctde_launcher.exe sets MCTDE_VIA_LAUNCHER=1 on the game process it spawns. If the game was
 // started WITHOUT the launcher (env var absent) -- whether by Steam launching DARKSOULS.exe
 // directly or a folder double-click -- close the game and reopen the launcher, so play always
-// goes through it. Only enforced when mctde_launcher.exe is present beside the game, and can be
-// turned off with [Launcher] RequireLauncher=0 in mctde-link.ini.
+// goes through it. Only enforced when a launcher is present beside the game, and can be turned
+// off with [Launcher] RequireLauncher=0 in mctde-link.ini.
+//
+// On Linux (Wine / Proton) the launcher is the native mctde-launcher when it's in the folder:
+// see OpenNativeLauncher(). mctde_launcher.exe is only the fallback there.
 //
 // The reopened launcher is started "clean" so it isn't tied to Steam's PTDE session:
 //   * CREATE_BREAKAWAY_FROM_JOB pulls it out of Steam's kill-on-close job (Steam launches the
@@ -730,6 +733,126 @@ static void StripSteamEnvFromCurrentProcess()
         SetEnvironmentVariableW(n.c_str(), NULL);
 }
 
+// Quote one argument for a Windows command line (CommandLineToArgvW rules; Wine splits the same
+// way when it builds a Unix argv).
+static std::wstring QuoteArgW(const std::wstring& a)
+{
+    std::wstring out = L"\"";
+    size_t bs = 0;
+    for (wchar_t c : a)
+    {
+        if (c == L'\\') { ++bs; out += c; continue; }
+        if (c == L'"') out.append(bs + 1, L'\\');
+        bs = 0;
+        out += c;
+    }
+    out.append(bs, L'\\');
+    return out + L"\"";
+}
+
+// Linux: open the native launcher (mctde-launcher, a Linux program with no .exe) that sits beside
+// the game, from inside Wine / Proton. Returns true once it is opening.
+//
+// Wine starts a Unix program when CreateProcess is pointed at one, so a small sh script does the
+// work and reports on its stdout:
+//   - it first tries the launcher right here (plain Wine, Proton without a container);
+//   - inside Proton's Steam Linux Runtime container the host's Qt isn't visible and that fails, so
+//     it asks the Steam client to run the launcher outside the container
+//     (steam-runtime-launch-client --alongside-steam).
+// Each route is probed with `mctde-launcher --help` before it's used, and the script prints "ok"
+// only once a probe passed. Anything else -- not Wine, no native launcher, no sh, no working
+// route, no answer in time -- returns false and the caller carries on as it would without one.
+static bool OpenNativeLauncher()
+{
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return false;   // real Windows
+
+    wchar_t exePath[MAX_PATH] = { 0 };
+    if (!GetModuleFileNameW(NULL, exePath, MAX_PATH)) return false;
+    std::wstring dirW = exePath;
+    size_t slash = dirW.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return false;
+    dirW.resize(slash);                                   // the DATA folder, no trailing separator
+    DWORD attr = GetFileAttributesW((dirW + L"\\mctde-launcher").c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    typedef char*    (__cdecl *ToUnixFn)(const wchar_t*);
+    typedef wchar_t* (__cdecl *ToDosFn)(const char*);
+    ToUnixFn toUnix = k32 ? (ToUnixFn)GetProcAddress(k32, "wine_get_unix_file_name") : nullptr;
+    ToDosFn  toDos  = k32 ? (ToDosFn)GetProcAddress(k32, "wine_get_dos_file_name") : nullptr;
+    if (!toUnix || !toDos) return false;
+
+    char* ud = toUnix(dirW.c_str());
+    if (!ud) return false;
+    wchar_t unixDir[2048] = { 0 };
+    int n = MultiByteToWideChar(CP_UTF8, 0, ud, -1, unixDir, 2048);
+    HeapFree(GetProcessHeap(), 0, ud);
+    if (n <= 0 || unixDir[0] != L'/') return false;
+
+    wchar_t* shDos = toDos("/bin/sh");
+    if (!shDos) return false;
+    std::wstring sh = shDos;
+    HeapFree(GetProcessHeap(), 0, shDos);
+
+    // $1 = the DATA folder. The WINE* variables are this Wine's own bookkeeping; they must not
+    // follow the launcher into the Proton run it starts on PLAY.
+    static const wchar_t* script =
+        L"d=$1; l=\"$d/mctde-launcher\"\n"
+        L"[ -x \"$l\" ] || { echo fail; exit 0; }\n"
+        L"if \"$l\" --help >/dev/null 2>&1; then\n"
+        L"  echo ok\n"
+        L"  unset WINELOADER WINEDLLPATH WINESERVER WINEPREFIX WINEDATADIR WINEHOMEDIR WINEBUILDDIR"
+        L" WINECONFIGDIR WINEUSERNAME WINEDLLDIR0 WINEDLLDIR1 WINELOADERNOEXEC WINEPRELOADRESERVE\n"
+        L"  cd \"$d\" && exec \"$l\" --dir \"$d\" >/dev/null 2>&1\n"
+        L"fi\n"
+        L"for c in steam-runtime-launch-client"
+        L" /usr/lib/pressure-vessel/from-host/bin/steam-runtime-launch-client"
+        L" /run/pressure-vessel/pv-from-host/bin/steam-runtime-launch-client; do\n"
+        L"  command -v \"$c\" >/dev/null 2>&1 || continue\n"
+        L"  \"$c\" --alongside-steam -- \"$l\" --help >/dev/null 2>&1 || continue\n"
+        L"  echo ok\n"
+        L"  exec \"$c\" --alongside-steam --directory=\"$d\" -- \"$l\" --dir \"$d\" >/dev/null 2>&1\n"
+        L"done\n"
+        L"echo fail\n";
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmd = QuoteArgW(sh) + L" -c " + QuoteArgW(script) + L" sh " + QuoteArgW(unixDir);
+    std::vector<wchar_t> cb(cmd.begin(), cmd.end()); cb.push_back(0);
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL started = CreateProcessW(sh.c_str(), cb.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (!started) { CloseHandle(rd); return false; }
+    // Wine returns no handles for a Unix child; close whatever came back.
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+
+    // Wait for the script's verdict: "ok" (the launcher is opening) or "fail". The probes take
+    // well under a second; the limit only covers a route that hangs.
+    std::string got;
+    bool ok = false;
+    for (int i = 0; i < 100 && !ok; ++i)                  // up to ~10 s
+    {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) break;   // script ended, no verdict
+        if (avail == 0) { Sleep(100); continue; }
+        char buf[64]; DWORD r = 0;
+        if (!ReadFile(rd, buf, sizeof(buf), &r, NULL) || r == 0) break;
+        got.append(buf, r);
+        if (got.find("ok") != std::string::npos) ok = true;
+        else if (got.find("fail") != std::string::npos) break;
+    }
+    CloseHandle(rd);
+    return ok;
+}
+
 void EnforceLauncherOnce()
 {
     static volatile LONG done = 0;
@@ -743,6 +866,14 @@ void EnforceLauncherOnce()
     std::string iniPath = GetHubIniPath();
     if (GetPrivateProfileIntA("Launcher", "RequireLauncher", 1, iniPath.c_str()) == 0)
         return;   // feature disabled
+
+    // Linux: the native launcher takes over when it's in the folder. It starts the game through
+    // Proton itself, so no .exe launcher is needed there.
+    if (OpenNativeLauncher())
+    {
+        WriteHubLog("Game started without the launcher; opened the native Linux launcher (mctde-launcher) and exiting.");
+        ExitProcess(0);
+    }
 
     std::string launcher = ResolveGamePath("mctde_launcher.exe");
     DWORD attr = GetFileAttributesA(launcher.c_str());

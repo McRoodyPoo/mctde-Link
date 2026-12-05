@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.10
+
+- On Linux, starting DARKSOULS.exe directly (Steam's Play button, for one) now opens the native Linux launcher, `mctde-launcher`. Before, it opened the Windows `mctde_launcher.exe` inside Proton when that file was in the folder, and with only the Linux launcher installed the game ran with no launcher at all.
+
 ## v0.4.9 - NoRedist
 
 - Works on a fresh Windows install: `d3d9.dll` now has the C++ runtime built in. Before, a PC without the Visual C++ 2015-2022 (x86) redistributable couldn't load mctde-Link and Dark Souls closed immediately.

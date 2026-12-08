@@ -3559,17 +3559,31 @@ static bool ResolveSteamNetworking(bool logIt)
         return false;
     }
 
-    BYTE* thunk = (BYTE*)steamApi + 0x2F70;
-    BYTE first = 0;
-    __try { first = thunk[0]; }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+    // Prefer the exported SteamNetworking() accessor: it exists in PTDE's steam_api.dll and in
+    // every Steam API wrapper/replacement players drop in (those forward it to the real one).
+    // The raw +2F70 offset is only valid in PTDE's original steam_api.dll; in any other DLL it is
+    // the middle of some unrelated function, and calling it crashed the game on startup (seen
+    // with a 29 KB steam_api.dll wrapper + _steam_api.dll under Proton). So the offset is only
+    // used when the export is missing AND the bytes there are the expected "mov eax,[imm32]".
+    BYTE* thunk = (BYTE*)GetProcAddress(steamApi, "SteamNetworking");
+    if (!thunk)
     {
-        if (logIt) WriteLogLine("TRUEPING resolve failed: could not read steam_api.dll+2F70.");
-        return false;
+        BYTE* candidate = (BYTE*)steamApi + 0x2F70;
+        BYTE first = 0;
+        __try { first = candidate[0]; }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            if (logIt) WriteLogLine("TRUEPING resolve failed: could not read steam_api.dll+2F70.");
+            return false;
+        }
+        if (first != 0xA1)
+        {
+            if (logIt)
+                WriteLogf("TRUEPING resolve failed: steam_api.dll has no SteamNetworking export and +2F70 starts with %02X, not A1. TruePing stays off.", first);
+            return false;
+        }
+        thunk = candidate;
     }
-
-    if (first != 0xA1 && logIt)
-        WriteLogf("TRUEPING warning: steam_api.dll+2F70 first byte is %02X, expected A1 from MPChan notes. Trying anyway.", first);
 
     SteamNetworkingThunkFn thunkFn = (SteamNetworkingThunkFn)thunk;
     void* iface = NULL;

@@ -12,6 +12,7 @@
 #include "D3DOverlay.h"
 #include "PhantomUnleashed.h"
 #include "HideSoulCounter.h"
+#include "EquipCursorFix.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -8582,6 +8583,7 @@ extern "C" void McTDE_NetOverlay_OnProcessDetach(int processTerminating)
     // MUST be reverted or the game jumps into freed memory.
     PhantomUnleashed_Restore(); // revert phantom-cap patches so a half-patched image never outlives us
     HideSoulCounter_Restore();  // revert the soul-counter patch so a half-patched image never outlives us
+    EquipCursorFix_Restore();   // revert the equip-list cursor patch for the same reason
     DisableTruePingTimerPeriod();
     StopWebSocketServer();
     D3DOverlay_Shutdown();

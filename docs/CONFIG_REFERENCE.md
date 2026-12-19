@@ -94,6 +94,18 @@ Also suppress the transient `+N souls gained` popup that flashes on load-in and 
 
 `1` only writes the self-check to `HideSoulCounter.log` and never modifies the game (default). Set `0` with `Enabled=1` to actually hide it.
 
+## EquipCursorFix
+
+Fixes a vanilla equipment-menu bug. Opening the item list for an empty slot should put the cursor back on the row you last picked from for that slot, but when that row is on the last page of the list the game drops the cursor on the bottom row instead. Items you drop and pick back up go to the end of the list, so a hand-arranged weapon set lives on that page. Reversible (reverts on game close). On by default; the section does not need to exist in the ini.
+
+`Enabled=1`
+
+`1` replaces the list-open clamp in the exe (39 bytes, located by a unique signature so it survives relocation) with one that keeps a still-valid remembered position, and keeps the same item highlighted if the list got shorter. `0` leaves the vanilla behaviour.
+
+`VerifyOnly=0`
+
+`1` only writes the self-check to `EquipCursorFix.log` and never modifies the game.
+
 ## Overlay
 
 `ShowHeader=1`

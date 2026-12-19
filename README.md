@@ -10,6 +10,7 @@
 - Built-in **PhantomUnleashed** phantom-cap raiser (see below).
 - DLL chainloading for other PTDE tools via `GenericDLL` entries / a chainload folder.
 - Returned-home / session popup suppression.
+- Equipment-menu cursor fix: an empty slot's item list reopens on the row you last used, not the bottom row.
 - Optional local OBS browser overlay (see below).
 - Everything is INI-driven (`mctde-link.ini`); see `docs/CONFIG_REFERENCE.md` for every option.
 

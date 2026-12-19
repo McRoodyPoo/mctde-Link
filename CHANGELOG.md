@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New `[EquipCursorFix]` (on by default): fixes a vanilla equipment-menu bug where opening the item list for an empty slot threw the cursor to the bottom row instead of the row you last picked from, whenever that row was on the last page of the list. This hit hardest after dropping and re-picking weapons to arrange them, since those go to the end of the list. Set `Enabled=0` to keep the vanilla behaviour.
+
 ## v0.4.9 - NoRedist
 
 - Works on a fresh Windows install: `d3d9.dll` now has the C++ runtime built in. Before, a PC without the Visual C++ 2015-2022 (x86) redistributable couldn't load mctde-Link and Dark Souls closed immediately.

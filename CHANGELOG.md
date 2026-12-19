@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.11 - NoHitch
+
+- Fixed hitching while enemies and scenery load in as you move (most noticeable in Firelink Shrine).
+
 ## v0.4.10 - CursorFix
 
 - Fixed the equipment menu jumping to the bottom of the list when you open an empty slot.

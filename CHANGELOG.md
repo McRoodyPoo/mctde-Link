@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.4.10 - CursorFix
 
-- New `[EquipCursorFix]` (on by default): fixes a vanilla equipment-menu bug where opening the item list for an empty slot threw the cursor to the bottom row instead of the row you last picked from, whenever that row was on the last page of the list. This hit hardest after dropping and re-picking weapons to arrange them, since those go to the end of the list. Set `Enabled=0` to keep the vanilla behaviour.
+- Fixed the equipment menu jumping to the bottom of the list when you open an empty slot.
+- On by default; `[EquipCursorFix] Enabled=0` turns it off.
 
 ## v0.4.9 - NoRedist
 

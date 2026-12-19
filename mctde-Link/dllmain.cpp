@@ -26,6 +26,10 @@ typedef HRESULT(WINAPI* Direct3DCreate9Ex_t)(UINT SDKVersion, void** ppD3D);
 Direct3DCreate9_t g_realDirect3DCreate9 = NULL;
 Direct3DCreate9Ex_t g_realDirect3DCreate9Ex = NULL;
 
+// D3DX (d3dx9_43.dll) calls this with one argument and cleans the stack itself.
+typedef void (__cdecl* DebugSetMute_t)(BOOL mute);
+DebugSetMute_t g_realDebugSetMute = NULL;
+
 const char* HUB_INI_FILE = ".\\mctde-link.ini";
 const char* HUB_LOG_FILE = "mctde-link.log";
 
@@ -356,6 +360,7 @@ void LoadRealD3D9()
 
     g_realDirect3DCreate9 = create9;
     g_realDirect3DCreate9Ex = create9Ex;
+    g_realDebugSetMute = (DebugSetMute_t)GetProcAddress(module, "DebugSetMute");
 
     if (InterlockedCompareExchangePointer((PVOID volatile*)&g_realD3D9, module, NULL) != NULL)
     {
@@ -821,6 +826,25 @@ extern "C" void* WINAPI Direct3DCreate9(UINT SDKVersion)
         WriteHubLog("Direct3DCreate9 returned NULL.");
 
     return result;
+}
+
+// DebugSetMute must be exported by whatever module is named d3d9.dll.
+//
+// D3DX mutes the D3D debug output around every texture/surface operation. To do that it looks
+// up "DebugSetMute" in the module named d3d9.dll and caches the pointer. While the lookup
+// fails it tries again on EVERY call: GetModuleHandle + LoadLibraryA("d3d9.dll") +
+// GetProcAddress. Without this export that was ~170,000 LoadLibrary calls in half an hour of
+// play, each one also running every LoadLibrary hook in the process (the Steam overlay's hook
+// rescans the module list and maps the system d3d9.dll from disk each time). That stalled the
+// game's loader thread on every texture it created and showed up as hitching whenever an
+// area streamed characters or map pieces in. With the export, D3DX finds it once and never
+// calls LoadLibrary again.
+extern "C" void __cdecl DebugSetMute(BOOL mute)
+{
+    DebugSetMute_t real = g_realDebugSetMute;
+
+    if (real)
+        real(mute);
 }
 
 extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, void** ppD3D)

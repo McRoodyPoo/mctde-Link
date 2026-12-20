@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.12 - WarpSound
+
+- Fixed the Traversal Trinket's sound cutting off partway through a warp.
+- On by default; `[WarpSoundFix] Enabled=0` turns it off.
+
 ## v0.4.11 - NoHitch
 
 - Fixed hitching while enemies and scenery load in as you move (most noticeable in Firelink Shrine).

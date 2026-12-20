@@ -160,7 +160,7 @@ Vertical distance from the selected screen corner.
 
 Main overlay roster refresh interval in milliseconds. This controls slower row/state rebuilding, not the faster HP poll. Values below `250` are clamped to `250`.
 
-`HideLocal=0`
+`HideLocal=1`
 
 When set to `1`, hides the local/self row and only shows remote players.
 

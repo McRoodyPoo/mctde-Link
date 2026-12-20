@@ -1,0 +1,60 @@
+name: Pre-release assets
+
+# When a GitHub *pre-release* is published, build d3d9.dll (Release|Win32) from the tagged commit
+# and attach mctde-Link.zip (+ .sha256) to it, so a test build can be handed out without a local
+# Windows build. Full releases are left alone: those are packaged with tools/package_release.sh.
+# A pre-release never becomes /releases/latest, so players and the updaters never see it.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  assets:
+    if: github.event.release.prerelease
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build d3d9.dll (Release, Win32)
+        run: msbuild mctde-Link\mctde-Link.vcxproj /m /p:Configuration=Release /p:Platform=Win32 /v:minimal
+
+      - name: Package and attach mctde-Link.zip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $dll = Get-ChildItem -Recurse -Filter d3d9.dll | Where-Object { $_.FullName -match '\\Release\\' } | Select-Object -First 1
+          if (-not $dll) { throw "d3d9.dll not found after build" }
+
+          # Same guard as build.yml: players must not need the VC++ redistributable.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x86' } | Select-Object -First 1
+          $deps = & $dumpbin.FullName /nologo /dependents $dll.FullName
+          if ($deps | Select-String -Pattern 'VCRUNTIME|MSVCP|api-ms-win-crt|ucrtbase') { throw "d3d9.dll depends on the VC++ runtime" }
+
+          # mctde_input.dll (a renamed 32-bit steam_api.dll) isn't in the repo: reuse the current full release's copy.
+          Invoke-WebRequest "https://github.com/$env:REPO/releases/latest/download/mctde-Link.zip" -OutFile prev.zip
+          Expand-Archive prev.zip prev
+          $inputDll = Get-ChildItem prev -Recurse -Filter mctde_input.dll | Select-Object -First 1
+          if (-not $inputDll) { throw "mctde_input.dll not found in the latest release's mctde-Link.zip" }
+
+          New-Item -ItemType Directory pkg | Out-Null
+          Copy-Item $dll.FullName pkg\d3d9.dll
+          Copy-Item $inputDll.FullName pkg\mctde_input.dll
+          Copy-Item samples\mctde-link.sample.ini pkg\mctde-link.ini
+          Copy-Item README.md, CHANGELOG.md pkg\
+          Compress-Archive pkg\* mctde-Link.zip
+
+          $hash = (Get-FileHash mctde-Link.zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path mctde-Link.zip.sha256 -Value "$hash  mctde-Link.zip" -NoNewline
+          Get-ChildItem pkg, mctde-Link.zip | Format-Table Name, Length
+
+          gh release upload $env:TAG mctde-Link.zip mctde-Link.zip.sha256 --clobber --repo $env:REPO

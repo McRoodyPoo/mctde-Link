@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.16 - OwnRow
+
+- New installs hide your own row in the overlay.
+- `[Overlay] HideLocal=0` shows it again.
+
 ## v0.4.15 - QuietUpdate
 
 - The mctde-Link update pop-up no longer shows when mctde-Launcher is installed; the launcher updates Link instead.

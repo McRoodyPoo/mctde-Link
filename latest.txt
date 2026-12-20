@@ -1,5 +1,5 @@
 mctde=0.88
 mctde-link=0.4.16
-mctde-launcher=0.7.4
+mctde-launcher=0.7.5
 mctde-installer=0.5.2
 mctde-installer-linux=0.5.2

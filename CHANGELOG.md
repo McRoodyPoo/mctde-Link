@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.15 - QuietUpdate
+
+- The mctde-Link update pop-up no longer shows when mctde-Launcher is installed; the launcher updates Link instead.
+
 ## v0.4.14 - TruePing
 
 - Live ping is more accurate: it no longer rounds up in steps of about 17 ms.

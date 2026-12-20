@@ -958,6 +958,24 @@ static bool FileExistsA(const std::string& path)
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+// True when this game process was started by mctde-Launcher (it marks the game it spawns).
+static bool StartedByLauncher()
+{
+    char env[8] = { 0 };
+    return GetEnvironmentVariableA("MCTDE_VIA_LAUNCHER", env, sizeof(env)) > 0 && env[0] == '1';
+}
+
+// True when mctde-Launcher is installed next to the game: mctde_launcher.exe, or on Linux the
+// native launcher (it starts the game through Proton).
+static bool LauncherInstalled()
+{
+    std::string dir = GetDllDirectory();
+    if (!dir.empty() && dir[dir.size() - 1] != '\\' && dir[dir.size() - 1] != '/') dir += "\\";
+    if (FileExistsA(dir + "mctde_launcher.exe"))
+        return true;
+    return RunningUnderWine() && FileExistsA(dir + "mctde-launcher");
+}
+
 // ------------------------------------------------------------
 // "Install mctde-Launcher?" prompt
 // A MessageBox can't hold a link or a checkbox, so this is a small dialog built in memory.
@@ -1295,8 +1313,7 @@ static int ShowLauncherInstallPrompt(bool& dontShowAgain)
 // launcher can't be installed from inside Wine (the file would land without its executable bit).
 static void OfferLauncherInstall()
 {
-    char env[8] = { 0 };
-    if (GetEnvironmentVariableA("MCTDE_VIA_LAUNCHER", env, sizeof(env)) > 0 && env[0] == '1')
+    if (StartedByLauncher())
         return;   // started by the launcher already
 
     std::string iniPath = GetVersionIniPath();
@@ -1307,10 +1324,8 @@ static void OfferLauncherInstall()
     if (!dir.empty() && dir[dir.size() - 1] != '\\' && dir[dir.size() - 1] != '/') dir += "\\";
     std::string launcherPath = dir + "mctde_launcher.exe";
 
-    if (FileExistsA(launcherPath))
+    if (LauncherInstalled())
         return;   // already installed -- the launcher guard handles enforcement
-    if (RunningUnderWine() && FileExistsA(dir + "mctde-launcher"))
-        return;   // Linux: the native launcher is installed (it starts the game through Proton)
 
     if (GetPrivateProfileIntA("Launcher", "ShowInstallPrompt", 1, iniPath.c_str()) == 0)
         return;   // the player ticked "Don't show me again"
@@ -1460,6 +1475,16 @@ DWORD WINAPI VersionCheckThread(LPVOID)
 
     // mctde-Link auto-update.
     WriteLog("mctde-link update available.");
+
+    // With mctde-Launcher installed, updating mctde-Link is the launcher's job: it replaces
+    // d3d9.dll when it opens, before the game starts, and its Auto-Update box is where the player
+    // turns that on or off. So don't ask here as well (and don't close the game over it); this
+    // prompt is for installs that have no launcher.
+    if (StartedByLauncher() || LauncherInstalled())
+    {
+        WriteLog("mctde-Launcher is installed: leaving the mctde-Link update to it (no prompt).");
+        return 0;
+    }
 
     // Linux (Proton): the in-game updater swaps d3d9.dll with a PowerShell helper, and Proton has
     // no working PowerShell, so it can't run here. Both launchers (Windows under Proton, and the

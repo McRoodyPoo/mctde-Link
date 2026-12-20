@@ -71,6 +71,13 @@ to run unless `CURRENT_MCTDE_LINK_VERSION`, `version.rc`'s FILEVERSION and a `##
 heading all say X.Y.Z, and both dlls are 32-bit, so a release can't go out missing a file again
 (0.4.8 shipped without `mctde_input.dll`).
 
+### With mctde-Launcher installed
+
+The in-game checker shows its mctde-Link update prompt only when the launcher is missing. If
+`mctde_launcher.exe` is next to the game (or the game was started by the launcher), it logs the
+newer version and leaves the update to the launcher, which replaces `d3d9.dll` when it opens, with
+Auto-Update on. The mctde (NexusMods) prompt is not affected: nothing else checks that version.
+
 ### Linux (Proton)
 
 The same zip serves Linux: `d3d9.dll` runs inside Proton. The in-game updater can't swap the dll

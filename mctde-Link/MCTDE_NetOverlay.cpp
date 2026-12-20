@@ -13,6 +13,7 @@
 #include "PhantomUnleashed.h"
 #include "HideSoulCounter.h"
 #include "EquipCursorFix.h"
+#include "WarpSoundFix.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -8584,6 +8585,7 @@ extern "C" void McTDE_NetOverlay_OnProcessDetach(int processTerminating)
     PhantomUnleashed_Restore(); // revert phantom-cap patches so a half-patched image never outlives us
     HideSoulCounter_Restore();  // revert the soul-counter patch so a half-patched image never outlives us
     EquipCursorFix_Restore();   // revert the equip-list cursor patch for the same reason
+    WarpSoundFix_Restore();     // revert the warp sound patch for the same reason
     DisableTruePingTimerPeriod();
     StopWebSocketServer();
     D3DOverlay_Shutdown();

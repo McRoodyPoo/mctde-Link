@@ -97,6 +97,7 @@
     <ClInclude Include="PhantomUnleashedStage2.h" />
     <ClInclude Include="HideSoulCounter.h" />
     <ClInclude Include="EquipCursorFix.h" />
+    <ClInclude Include="WarpSoundFix.h" />
     <ClInclude Include="DSFont.h" />
   </ItemGroup>
   <ItemGroup>
@@ -111,6 +112,7 @@
     <ClCompile Include="PhantomUnleashedStage2.cpp" />
     <ClCompile Include="HideSoulCounter.cpp" />
     <ClCompile Include="EquipCursorFix.cpp" />
+    <ClCompile Include="WarpSoundFix.cpp" />
     <ClCompile Include="DSFont.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

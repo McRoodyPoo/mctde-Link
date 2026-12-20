@@ -10,6 +10,7 @@
 #include "PhantomUnleashed.h"
 #include "HideSoulCounter.h"
 #include "EquipCursorFix.h"
+#include "WarpSoundFix.h"
 
 #ifdef MCTDE_LINK_SINGLE_DLL
 extern "C" void McTDE_NetOverlay_OnProcessAttach(HMODULE hModule);
@@ -804,6 +805,9 @@ extern "C" void* WINAPI Direct3DCreate9(UINT SDKVersion)
     // Same gate point: fix the equip-list cursor reset unless [EquipCursorFix] opts out.
     // Idempotent; runs on the game's main thread before device creation.
     EquipCursorFix_Start();
+    // Same gate point: keep the mod's own sounds playing through a cutscene warp unless
+    // [WarpSoundFix] opts out. Idempotent; runs on the game's main thread before device creation.
+    WarpSoundFix_Start();
 #endif
 
     LoadCompatibilityDllsOnce();
@@ -860,6 +864,9 @@ extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, void** ppD3D)
     // Same gate point: fix the equip-list cursor reset unless [EquipCursorFix] opts out.
     // Idempotent; runs on the game's main thread before device creation.
     EquipCursorFix_Start();
+    // Same gate point: keep the mod's own sounds playing through a cutscene warp unless
+    // [WarpSoundFix] opts out. Idempotent; runs on the game's main thread before device creation.
+    WarpSoundFix_Start();
 #endif
 
     LoadCompatibilityDllsOnce();

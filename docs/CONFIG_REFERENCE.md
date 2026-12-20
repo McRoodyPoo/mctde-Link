@@ -106,6 +106,18 @@ Fixes a vanilla equipment-menu bug. Opening the item list for an empty slot shou
 
 `1` only writes the self-check to `EquipCursorFix.log` and never modifies the game.
 
+## WarpSoundFix
+
+Lets the Traversal Trinket's sounds play through a cutscene warp. About half a second into the warp the game stops every sound in the warp's group, which cut the trinket's sound off for everyone who heard it start. Reversible (reverts on game close). On by default; the section does not need to exist in the ini.
+
+`Enabled=1`
+
+`1` replaces the code that stops those sounds (44 bytes in the exe, located by a unique signature so it survives relocation) with the same logic plus a test that skips any sound whose event name starts with `s1`, which is what the mod's own sounds are named. Every other sound is stopped exactly as before. An exe that already has the same change made on disk is recognised and left alone. `0` leaves the vanilla behaviour.
+
+`VerifyOnly=0`
+
+`1` only writes the self-check to `WarpSoundFix.log` and never modifies the game.
+
 ## Overlay
 
 `ShowHeader=1`

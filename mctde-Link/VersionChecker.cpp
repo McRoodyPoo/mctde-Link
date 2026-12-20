@@ -71,6 +71,7 @@
 #define MCTDE_LAUNCHER_EXE_URL     L"https://github.com/McRoodyPoo/mctde-Launcher/releases/latest/download/mctde_launcher.exe"
 #define MCTDE_LAUNCHER_SHA256_URL  L"https://github.com/McRoodyPoo/mctde-Launcher/releases/latest/download/mctde_launcher.exe.sha256"
 #define MCTDE_LAUNCHER_RELEASES_URL "https://github.com/McRoodyPoo/mctde-Launcher/releases/latest"
+#define MCTDE_LAUNCHER_SOURCE_URL   "https://github.com/McRoodyPoo/mctde-Launcher"
 
 // The update zip URL (MCTDE_LINK_RELEASE_ZIP_URL) is defined per-channel above.
 //
@@ -957,6 +958,337 @@ static bool FileExistsA(const std::string& path)
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+// ------------------------------------------------------------
+// "Install mctde-Launcher?" prompt
+// A MessageBox can't hold a link or a checkbox, so this is a small dialog built in memory.
+// The body text is painted by hand so "here" can sit inline as a clickable link (SysLink
+// would need comctl32 v6, which the game doesn't load).
+// ------------------------------------------------------------
+#define IDC_LAUNCHER_DONT_SHOW 1001
+
+struct LauncherPromptState
+{
+    bool  dontShowAgain;
+    HFONT fontBody;
+    HFONT fontHeading;
+    HFONT fontLink;
+    HICON icon;
+    int   iconSize;
+    POINT iconPos;
+    RECT  headingRect;
+    RECT  bodyRect;
+    RECT  linkRect;
+};
+
+static const char* kLauncherPromptHeading = "Would you like to install mctde-Launcher?";
+
+struct LauncherPromptToken { std::string text; bool link; bool spaceBefore; };
+
+static std::vector<LauncherPromptToken> LauncherPromptTokens()
+{
+    std::vector<LauncherPromptToken> toks;
+    std::istringstream words("mctde-Launcher is a simple GUI for managing your DSFix and "
+                             "mctde-Link settings. Source available");
+    std::string w;
+    while (words >> w)
+        toks.push_back({ w, false, !toks.empty() });
+    toks.push_back({ "here", true, true });
+    toks.push_back({ ".", false, false });
+    return toks;
+}
+
+static int LauncherPromptTextWidth(HDC dc, HFONT font, const std::string& text)
+{
+    HGDIOBJ old = SelectObject(dc, font);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32A(dc, text.c_str(), (int)text.size(), &sz);
+    SelectObject(dc, old);
+    return sz.cx;
+}
+
+// Word-wraps the body paragraph into `area`. Returns its height; records where "here" landed.
+// With draw=false it only measures.
+static int LayoutLauncherPromptBody(HDC dc, LauncherPromptState& s, const RECT& area, bool draw)
+{
+    std::vector<LauncherPromptToken> toks = LauncherPromptTokens();
+    int width = area.right - area.left;
+    int spaceW = LauncherPromptTextWidth(dc, s.fontBody, " ");
+
+    TEXTMETRICA tm;
+    HGDIOBJ old = SelectObject(dc, s.fontBody);
+    GetTextMetricsA(dc, &tm);
+    SelectObject(dc, old);
+    int lineH = tm.tmHeight;
+
+    int x = 0, y = 0;
+    for (size_t i = 0; i < toks.size(); ++i)
+    {
+        HFONT font = toks[i].link ? s.fontLink : s.fontBody;
+        int tokW = LauncherPromptTextWidth(dc, font, toks[i].text);
+
+        // Keep a token together with any punctuation glued to it (no space before).
+        int groupW = tokW;
+        for (size_t j = i + 1; j < toks.size() && !toks[j].spaceBefore; ++j)
+            groupW += LauncherPromptTextWidth(dc, toks[j].link ? s.fontLink : s.fontBody, toks[j].text);
+
+        int gap = (toks[i].spaceBefore && x > 0) ? spaceW : 0;
+        if (x > 0 && toks[i].spaceBefore && x + gap + groupW > width)
+        {
+            x = 0;
+            y += lineH;
+            gap = 0;
+        }
+        x += gap;
+
+        int px = area.left + x, py = area.top + y;
+        if (draw)
+        {
+            HGDIOBJ prev = SelectObject(dc, font);
+            SetTextColor(dc, toks[i].link ? RGB(0, 102, 204) : GetSysColor(COLOR_WINDOWTEXT));
+            TextOutA(dc, px, py, toks[i].text.c_str(), (int)toks[i].text.size());
+            SelectObject(dc, prev);
+        }
+        if (toks[i].link)
+            SetRect(&s.linkRect, px, py, px + tokW, py + lineH);
+        x += tokW;
+    }
+    return y + lineH;
+}
+
+static bool LauncherPromptCursorOnLink(HWND dlg, const LauncherPromptState& s)
+{
+    POINT pt;
+    GetCursorPos(&pt);
+    ScreenToClient(dlg, &pt);
+    return PtInRect(&s.linkRect, pt) != FALSE;
+}
+
+static INT_PTR CALLBACK LauncherPromptProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    LauncherPromptState* s = (LauncherPromptState*)GetWindowLongPtr(dlg, DWLP_USER);
+
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+    {
+        s = (LauncherPromptState*)lParam;
+        SetWindowLongPtr(dlg, DWLP_USER, (LONG_PTR)s);
+
+        NONCLIENTMETRICSA ncm;
+        ZeroMemory(&ncm, sizeof(ncm));
+        ncm.cbSize = sizeof(ncm);
+        LOGFONTA lf;
+        if (SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+            lf = ncm.lfMessageFont;
+        else
+            GetObjectA(GetStockObject(DEFAULT_GUI_FONT), sizeof(lf), &lf);
+        s->fontBody = CreateFontIndirectA(&lf);
+        LOGFONTA lfLink = lf;
+        lfLink.lfUnderline = TRUE;
+        s->fontLink = CreateFontIndirectA(&lfLink);
+        LOGFONTA lfHead = lf;
+        lfHead.lfWeight = FW_BOLD;
+        lfHead.lfHeight = lf.lfHeight * 6 / 5;
+        s->fontHeading = CreateFontIndirectA(&lfHead);
+
+        s->icon = LoadIcon(NULL, IDI_QUESTION);
+        s->iconSize = GetSystemMetrics(SM_CXICON);
+
+        HDC dc = GetDC(dlg);
+        TEXTMETRICA tm;
+        HGDIOBJ old = SelectObject(dc, s->fontBody);
+        GetTextMetricsA(dc, &tm);
+        SelectObject(dc, old);
+        int u = tm.tmHeight;                       // layout unit: one line of body text
+
+        int margin   = u;
+        int contentX = margin + s->iconSize + u * 3 / 4;
+        int contentW = u * 22;
+        s->iconPos.x = margin;
+        s->iconPos.y = margin;
+
+        RECT hr = { contentX, margin, contentX + contentW, margin };
+        old = SelectObject(dc, s->fontHeading);
+        DrawTextA(dc, kLauncherPromptHeading, -1, &hr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        hr.right = contentX + contentW;
+        s->headingRect = hr;
+
+        RECT br = { contentX, hr.bottom + u * 2 / 3, contentX + contentW, 0 };
+        br.bottom = br.top + LayoutLauncherPromptBody(dc, *s, br, false);
+        s->bodyRect = br;
+
+        int checkTextW = LauncherPromptTextWidth(dc, s->fontBody, "Don't show me again");
+        ReleaseDC(dlg, dc);
+
+        int textBottom = br.bottom;
+        if (s->iconPos.y + s->iconSize > textBottom) textBottom = s->iconPos.y + s->iconSize;
+
+        int btnW = u * 5, btnH = u * 3 / 2;
+        int rowY = textBottom + u * 3 / 2;
+        int clientW = contentX + contentW + margin;
+        int clientH = rowY + btnH + margin;
+
+        int noX  = clientW - margin - btnW;
+        int yesX = noX - u / 2 - btnW;
+        HINSTANCE inst = (HINSTANCE)GetWindowLongPtr(dlg, GWLP_HINSTANCE);
+        HWND yes = CreateWindowExA(0, "BUTTON", "Yes", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON,
+                                   yesX, rowY, btnW, btnH, dlg, (HMENU)(INT_PTR)IDYES, inst, NULL);
+        HWND no  = CreateWindowExA(0, "BUTTON", "No", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   noX, rowY, btnW, btnH, dlg, (HMENU)(INT_PTR)IDNO, inst, NULL);
+        HWND chk = CreateWindowExA(0, "BUTTON", "Don't show me again", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX,
+                                   margin, rowY, checkTextW + u * 2, btnH, dlg, (HMENU)(INT_PTR)IDC_LAUNCHER_DONT_SHOW, inst, NULL);
+        SendMessageA(yes, WM_SETFONT, (WPARAM)s->fontBody, FALSE);
+        SendMessageA(no,  WM_SETFONT, (WPARAM)s->fontBody, FALSE);
+        SendMessageA(chk, WM_SETFONT, (WPARAM)s->fontBody, FALSE);
+
+        DWORD style   = (DWORD)GetWindowLongPtr(dlg, GWL_STYLE);
+        DWORD exStyle = (DWORD)GetWindowLongPtr(dlg, GWL_EXSTYLE);
+        RECT wr = { 0, 0, clientW, clientH };
+        AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+        int winW = wr.right - wr.left, winH = wr.bottom - wr.top;
+        RECT work;
+        if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0))
+            SetRect(&work, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        SetWindowPos(dlg, HWND_TOPMOST,
+                     work.left + (work.right - work.left - winW) / 2,
+                     work.top + (work.bottom - work.top - winH) / 2,
+                     winW, winH, SWP_SHOWWINDOW);
+
+        SendMessageA(dlg, DM_SETDEFID, IDYES, 0);
+        SetForegroundWindow(dlg);
+        SetFocus(yes);
+        return FALSE;   // focus set by hand
+    }
+
+    case WM_PAINT:
+    {
+        if (!s) break;
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(dlg, &ps);
+        SetBkMode(dc, TRANSPARENT);
+        if (s->icon)
+            DrawIconEx(dc, s->iconPos.x, s->iconPos.y, s->icon, s->iconSize, s->iconSize, 0, NULL, DI_NORMAL);
+
+        HGDIOBJ old = SelectObject(dc, s->fontHeading);
+        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        RECT hr = s->headingRect;
+        DrawTextA(dc, kLauncherPromptHeading, -1, &hr, DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+
+        LayoutLauncherPromptBody(dc, *s, s->bodyRect, true);
+        EndPaint(dlg, &ps);
+        return TRUE;
+    }
+
+    case WM_SETCURSOR:
+        if (s && (HWND)wParam == dlg && LOWORD(lParam) == HTCLIENT && LauncherPromptCursorOnLink(dlg, *s))
+        {
+            SetCursor(LoadCursor(NULL, IDC_HAND));
+            SetWindowLongPtr(dlg, DWLP_MSGRESULT, TRUE);
+            return TRUE;
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (s && LauncherPromptCursorOnLink(dlg, *s))
+        {
+            ShellExecuteA(dlg, "open", MCTDE_LAUNCHER_SOURCE_URL, NULL, NULL, SW_SHOWNORMAL);
+            return TRUE;
+        }
+        break;
+
+    case WM_COMMAND:
+    {
+        int id = LOWORD(wParam);
+        if (id == IDYES || id == IDNO || id == IDCANCEL)   // IDCANCEL: Esc or the X button
+        {
+            if (s) s->dontShowAgain = IsDlgButtonChecked(dlg, IDC_LAUNCHER_DONT_SHOW) == BST_CHECKED;
+            EndDialog(dlg, id == IDYES ? IDYES : IDNO);
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_DESTROY:
+        if (s)
+        {
+            if (s->fontBody)    DeleteObject(s->fontBody);
+            if (s->fontLink)    DeleteObject(s->fontLink);
+            if (s->fontHeading) DeleteObject(s->fontHeading);
+            s->fontBody = s->fontLink = s->fontHeading = NULL;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+// Shows the prompt. Returns IDYES or IDNO; dontShowAgain reports the checkbox.
+static int ShowLauncherInstallPrompt(bool& dontShowAgain)
+{
+    dontShowAgain = false;
+
+    // Borrow shell32's comctl32 v6 manifest so the buttons and checkbox get the system theme
+    // (the game's exe has no such manifest). Optional: on failure they're just drawn unthemed.
+    HANDLE actCtx = INVALID_HANDLE_VALUE;
+    ULONG_PTR actCookie = 0;
+    bool actActive = false;
+    wchar_t sysDir[MAX_PATH];
+    UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen > 0 && sysLen < MAX_PATH - 16)
+    {
+        std::wstring shell32 = std::wstring(sysDir) + L"\\shell32.dll";
+        ACTCTXW ctx;
+        ZeroMemory(&ctx, sizeof(ctx));
+        ctx.cbSize = sizeof(ctx);
+        ctx.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID;
+        ctx.lpSource = shell32.c_str();
+        ctx.lpResourceName = MAKEINTRESOURCEW(124);
+        ctx.lpAssemblyDirectory = sysDir;
+        actCtx = CreateActCtxW(&ctx);
+        if (actCtx != INVALID_HANDLE_VALUE && ActivateActCtx(actCtx, &actCookie))
+        {
+            actActive = true;
+            LoadLibraryW(L"comctl32.dll");   // the v6 one, while the context is active
+        }
+    }
+
+    // In-memory dialog template with no controls; WM_INITDIALOG creates and sizes them.
+    static const wchar_t kTitle[] = L"mctde-Launcher";
+    std::vector<WORD> tmpl((sizeof(DLGTEMPLATE) / sizeof(WORD)) + 2 + (sizeof(kTitle) / sizeof(WORD)) + 2, 0);
+    DLGTEMPLATE* dt = (DLGTEMPLATE*)tmpl.data();
+    dt->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFOREGROUND;
+    dt->dwExtendedStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    dt->cdit = 0;
+    dt->cx = 200;
+    dt->cy = 100;
+    WORD* p = (WORD*)(dt + 1);
+    *p++ = 0;   // no menu
+    *p++ = 0;   // default dialog class
+    memcpy(p, kTitle, sizeof(kTitle));
+
+    LauncherPromptState state;
+    ZeroMemory(&state, sizeof(state));
+    INT_PTR r = DialogBoxIndirectParamW(GetModuleHandleW(NULL), dt, NULL, LauncherPromptProc, (LPARAM)&state);
+
+    if (actActive) DeactivateActCtx(0, actCookie);
+    if (actCtx != INVALID_HANDLE_VALUE) ReleaseActCtx(actCtx);
+
+    if (r == -1 || r == 0)
+    {
+        WriteLog("Launcher prompt dialog failed (error " + std::to_string(GetLastError()) + "); falling back to a message box.");
+        int mb = MessageBoxA(NULL,
+            "Would you like to install mctde-Launcher?\n\n"
+            "mctde-Launcher is a simple GUI for managing your DSFix and mctde-Link settings. "
+            "Source available at " MCTDE_LAUNCHER_SOURCE_URL ".",
+            "mctde-Launcher", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
+        return mb == IDYES ? IDYES : IDNO;
+    }
+
+    dontShowAgain = state.dontShowAgain;
+    return (int)r;
+}
+
 // If the launcher is missing (and the game wasn't started by it), offer to download it from
 // the official GitHub release over HTTPS, verify it, install it, and open it. Consent-gated.
 // On Linux this fetches the Windows launcher too: it runs under Proton, and the native Linux
@@ -980,14 +1312,16 @@ static void OfferLauncherInstall()
     if (RunningUnderWine() && FileExistsA(dir + "mctde-launcher"))
         return;   // Linux: the native launcher is installed (it starts the game through Proton)
 
-    int r = MessageBoxA(NULL,
-        "The mctde launcher isn't installed yet.\n\n"
-        "mctde-Link uses a small launcher (mctde_launcher.exe) to apply DSFix and "
-        "PhantomUnleashed options. Download and install it from the official source\n"
-        "github.com/McRoodyPoo/mctde-Launcher (over HTTPS)?\n\n"
-        "Yes  -  Download, verify, install, and open it. Dark Souls will close.\n"
-        "No   -  Continue without it this time.",
-        "Install the mctde launcher?", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
+    if (GetPrivateProfileIntA("Launcher", "ShowInstallPrompt", 1, iniPath.c_str()) == 0)
+        return;   // the player ticked "Don't show me again"
+
+    bool dontShowAgain = false;
+    int r = ShowLauncherInstallPrompt(dontShowAgain);
+    if (dontShowAgain)
+    {
+        WritePrivateProfileStringA("Launcher", "ShowInstallPrompt", "0", iniPath.c_str());
+        WriteLog("Launcher install prompt turned off ([Launcher] ShowInstallPrompt=0).");
+    }
     if (r != IDYES) { WriteLog("User declined launcher install."); return; }
 
     WriteLog("Downloading launcher from github.com/McRoodyPoo/mctde-Launcher.");

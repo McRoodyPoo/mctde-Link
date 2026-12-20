@@ -351,6 +351,8 @@ struct TruePingPeerInfo
     ULONGLONG lastPingTick = 0;
     uint32_t lastNonce = 0;
     uint64_t lastPingQpc = 0;
+    bool pongPending = false;            // a PING is out and its PONG has not been read yet
+    ULONGLONG fastPollUntilTick = 0;     // poll at ~1ms for that PONG until this tick
 };
 
 #pragma pack(push, 1)
@@ -555,6 +557,13 @@ static int g_truePingSmoothWeight = 4;
 static int g_truePingDisplayMode = 2;
 static int g_truePingBestWindow = 8;
 static int g_truePingPollSleepMs = 1;
+// FastPollMs: after a PING goes out, the thread polls for its PONG about every 1ms for up to
+// this long, instead of every PollSleepMs. The PING is stamped on a loop tick and the PONG is
+// only seen on a later one, so without this the measured round trip is a whole number of
+// PollSleepMs periods (33ms in the release config: the display could only show 16, 33, 50...
+// and read up to ~17ms high). 0 = off. Outside that window the loop sleeps PollSleepMs as before.
+static int g_truePingFastPollMs = 500;
+static HANDLE g_truePingFastTimer = NULL;
 static bool g_truePingUseHighResTimer = true;
 static bool g_truePingTimerPeriodSet = false;
 typedef UINT(WINAPI* TimePeriodFn)(UINT);
@@ -1548,6 +1557,9 @@ static void LoadConfig(bool logIt)
     g_truePingPollSleepMs = GetPrivateProfileIntA("TruePing", "PollSleepMs", 1, g_iniPath);
     if (g_truePingPollSleepMs < 0) g_truePingPollSleepMs = 0;
     if (g_truePingPollSleepMs > 50) g_truePingPollSleepMs = 50;
+    g_truePingFastPollMs = GetPrivateProfileIntA("TruePing", "FastPollMs", 500, g_iniPath);
+    if (g_truePingFastPollMs < 0) g_truePingFastPollMs = 0;
+    if (g_truePingFastPollMs > 2000) g_truePingFastPollMs = 2000;
     g_truePingUseHighResTimer = GetPrivateProfileIntA("TruePing", "UseHighResTimer", 1, g_iniPath) != 0;
 
     g_webSocketEnabled = GetPrivateProfileIntA("WebSocket", "Enabled", 1, g_iniPath) != 0;
@@ -1564,7 +1576,7 @@ static void LoadConfig(bool logIt)
     if (logIt)
     {
         WriteLogf(
-            "Config: corner='%s' parsed=%s padding=(%d,%d) refresh=%d font='%s' fontHeight=%d hpFontHeight=%d lineHeight=%d hideLocal=%d showHeader=%d topmost=%d showUnknown=%d showPing=%d showHp=%d showName=%d showHpField=%d showLocalMarker=%d toggleKey=0x%02X toggleMod=0x%02X hpPollMs=%d hpOff=%d/%d hpAuto=%d oneHpLinger=%lu instantRefill=%d instantGain=%d oldPing=forever dump=%d p2p=%d ttl=%lu truePing=%d sendEnabled=%d recvEnabled=%d ch=%d allowGameCh=%d sendMs=%d helloMs=%d staleMs=%d sendType=%d verbose=%d sourceMarker=%d smooth=%d smoothWeight=%d displayMode=%d bestWindow=%d pollSleepMs=%d highResTimer=%d",
+            "Config: corner='%s' parsed=%s padding=(%d,%d) refresh=%d font='%s' fontHeight=%d hpFontHeight=%d lineHeight=%d hideLocal=%d showHeader=%d topmost=%d showUnknown=%d showPing=%d showHp=%d showName=%d showHpField=%d showLocalMarker=%d toggleKey=0x%02X toggleMod=0x%02X hpPollMs=%d hpOff=%d/%d hpAuto=%d oneHpLinger=%lu instantRefill=%d instantGain=%d oldPing=forever dump=%d p2p=%d ttl=%lu truePing=%d sendEnabled=%d recvEnabled=%d ch=%d allowGameCh=%d sendMs=%d helloMs=%d staleMs=%d sendType=%d verbose=%d sourceMarker=%d smooth=%d smoothWeight=%d displayMode=%d bestWindow=%d pollSleepMs=%d highResTimer=%d fastPollMs=%d",
             corner,
             g_cornerText,
             g_paddingX,
@@ -1611,7 +1623,8 @@ static void LoadConfig(bool logIt)
             g_truePingDisplayMode,
             g_truePingBestWindow,
             g_truePingPollSleepMs,
-            g_truePingUseHighResTimer ? 1 : 0
+            g_truePingUseHighResTimer ? 1 : 0,
+            g_truePingFastPollMs
         );
     }
 }
@@ -3735,6 +3748,7 @@ static void HandleMctpPacket(uint64_t remoteSteamId, const MctdePingPacket& pkt)
                 it->second.pingMs = pingMs;
                 it->second.lastSeenTick = nowTick;
                 it->second.handshaken = true;
+                it->second.pongPending = false;
                 accepted = true;
             }
         }
@@ -3965,6 +3979,10 @@ static void TickTruePingSends()
                 nonce = info.lastNonce;
                 qpc = info.lastPingQpc;
                 sendPing = true;
+                // Watch closely for this PING's PONG. Not for a stale peer: it is re-pinged on
+                // every send tick, and a peer that has gone quiet must not keep the fast poll on.
+                info.pongPending = !stale && g_truePingFastPollMs > 0;
+                info.fastPollUntilTick = now + (ULONGLONG)g_truePingFastPollMs;
             }
         }
         LeaveCriticalSection(&g_truePingLock);
@@ -3973,6 +3991,56 @@ static void TickTruePingSends()
         else if (sendPing)
             SendMctpPacket(steamId, MCTP_PING, nonce, qpc);
     }
+}
+
+// True while a PING sent within the last FastPollMs still has no PONG.
+static bool TruePingReplyPending()
+{
+    if (g_truePingFastPollMs <= 0 || !g_truePingLockReady)
+        return false;
+    ULONGLONG now = GetTickCount64();
+    bool pending = false;
+    EnterCriticalSection(&g_truePingLock);
+    for (std::unordered_map<uint64_t, TruePingPeerInfo>::const_iterator it = g_truePingBySteamId.begin(); it != g_truePingBySteamId.end(); ++it)
+    {
+        if (it->second.pongPending && now < it->second.fastPollUntilTick)
+        {
+            pending = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_truePingLock);
+    return pending;
+}
+
+// Waits about 1ms. A high-resolution waitable timer (Windows 10 1803+) does that whatever the
+// system timer period is and without changing it; elsewhere Sleep(1), which is as fine as the
+// process's timer period (the game asks for a short one through timeBeginPeriod).
+static void TruePingShortWait()
+{
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static bool triedTimer = false;
+    if (!triedTimer)
+    {
+        triedTimer = true;
+        g_truePingFastTimer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (g_truePingDebug)
+            WriteLogf("TRUEPING fast poll: %s.", g_truePingFastTimer ? "high-resolution timer" : "no high-resolution timer, using Sleep(1)");
+    }
+
+    if (g_truePingFastTimer)
+    {
+        LARGE_INTEGER due;
+        due.QuadPart = -10000;   // 1ms, in 100ns units, relative
+        if (SetWaitableTimer(g_truePingFastTimer, &due, 0, NULL, NULL, FALSE))
+        {
+            WaitForSingleObject(g_truePingFastTimer, 50);
+            return;
+        }
+    }
+    Sleep(1);
 }
 
 static bool GetTruePingForSteamId(uint64_t steamId, int& outPingMs, int& outRttMs)
@@ -7115,10 +7183,17 @@ static DWORD WINAPI TruePingThread(LPVOID)
             TickTruePingSends();
             lastSendTick = now;
         }
-        if (g_truePingPollSleepMs > 0)
+        if (g_truePingPollSleepMs > 1 && TruePingReplyPending())
+            TruePingShortWait();   // a PONG is due: see it within ~1ms instead of a full period
+        else if (g_truePingPollSleepMs > 0)
             Sleep((DWORD)g_truePingPollSleepMs);
         else
             SwitchToThread();
+    }
+    if (g_truePingFastTimer)
+    {
+        CloseHandle(g_truePingFastTimer);
+        g_truePingFastTimer = NULL;
     }
     DisableTruePingTimerPeriod();
     WriteLogLine("TRUEPING thread stopped.");

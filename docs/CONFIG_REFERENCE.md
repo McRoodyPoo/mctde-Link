@@ -258,6 +258,10 @@ Enables `timeBeginPeriod(1)` while the true-ping thread is running. This can imp
 
 Sleep interval for the true-ping receive/send worker loop. Lower values react faster but can cost more CPU and frametime stability. Clamped to `0` through `50`.
 
+`FastPollMs=500`
+
+After a ping goes out, the worker checks for its reply about every 1 ms for up to this many milliseconds, then goes back to `PollSleepMs`. Without it a reply is only noticed on the next `PollSleepMs` wake-up, so the measured round trip is a whole number of those periods: at `PollSleepMs=33` the display could only show about 16, 33, 50, 67... and read up to about 17 ms high. Only this client's own display changes; nothing different is sent. `0` turns it off. Clamped to `0` through `2000`. A peer that has stopped answering does not keep the fast check running.
+
 `DisplayMode=2`
 
 Controls displayed true-ping smoothing. `0` shows latest raw RTT/2 sample, `1` uses EWMA smoothing, and `2` shows the recent best/floor sample. `2` is recommended for stable display.

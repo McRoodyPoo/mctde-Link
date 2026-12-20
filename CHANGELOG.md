@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Live ping is more accurate: it no longer rounds up in steps of about 17 ms.
+- On by default; `[TruePing] FastPollMs=0` turns it off.
+
 ## v0.4.13 - LauncherPrompt
 
 - The prompt to install mctde-Launcher is simpler, links to the source, and has a "Don't show me again" checkbox.

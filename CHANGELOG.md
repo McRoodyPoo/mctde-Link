@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.13 - LauncherPrompt
+
+- The prompt to install mctde-Launcher is simpler, links to the source, and has a "Don't show me again" checkbox.
+- `[Launcher] ShowInstallPrompt=1` brings the prompt back.
+
 ## v0.4.12 - WarpSound
 
 - Fixed the Traversal Trinket's sound cutting off partway through a warp.

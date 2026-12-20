@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.14 - TruePing
 
 - Live ping is more accurate: it no longer rounds up in steps of about 17 ms.
 - On by default; `[TruePing] FastPollMs=0` turns it off.
